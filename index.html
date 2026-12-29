@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Dense Rigid-Body Circle Packer</title>
+<style>
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #121212;
+    color: #e0e0e0;
+    margin: 0;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+  }
+  #sidebar {
+    width: 310px;
+    background: #1e1e1e;
+    padding: 20px;
+    border-right: 1px solid #333;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    overflow-y: auto;
+  }
+  h2 { margin: 0 0 5px 0; font-size: 1.2rem; color: #fff; }
+  .control-group { display: flex; flex-direction: column; gap: 5px; }
+  label { font-size: 0.85rem; color: #aaa; display: flex; justify-content: space-between; }
+  input[type="range"], input[type="file"], textarea {
+    background: #2a2a2a;
+    border: 1px solid #444;
+    color: #fff;
+    padding: 6px;
+    border-radius: 4px;
+    font-family: inherit;
+  }
+  textarea { height: 70px; font-family: monospace; font-size: 0.75rem; resize: vertical; }
+  button {
+    background: #2563eb;
+    color: white;
+    border: none;
+    padding: 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-weight: 600;
+    transition: background 0.2s;
+  }
+  button:hover { background: #1d4ed8; }
+  button:disabled { background: #444; cursor: not-allowed; }
+  button.secondary { background: #333; }
+  button.secondary:hover { background: #444; }
+  #stats {
+    background: #161616;
+    padding: 10px;
+    border-radius: 4px;
+    font-size: 0.8rem;
+    line-height: 1.6;
+    border: 1px solid #2a2a2a;
+  }
+  #canvas-container {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    position: relative;
+  }
+  svg#viewport {
+    width: 100%;
+    height: 100%;
+    background: #181818;
+    border: 1px solid #333;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <h2>Dense Circle Packer</h2>
+  
+  <div class="control-group">
+    <label>Load SVG File</label>
+    <input type="file" id="svgFile" accept=".svg">
+  </div>
+
+  <div class="control-group">
+    <label>Or Paste SVG / Path <code>d</code></label>
+    <textarea id="svgInput" placeholder="Paste full <svg> or just path d='...'"></textarea>
+    <button class="secondary" id="loadTextBtn">Load Input</button>
+  </div>
+
+  <div class="control-group">
+    <label>Target Radius <span id="radVal">8</span>px</label>
+    <input type="range" id="targetRadius" min="2" max="40" step="0.5" value="8">
+  </div>
+
+  <div class="control-group">
+    <label>Simulation Speed <span id="speedVal">Fast</span></label>
+    <input type="range" id="speed" min="1" max="5" value="3">
+  </div>
+
+  <div style="display: flex; gap: 8px;">
+    <button id="startBtn" style="flex: 2;">Start Packing</button>
+    <button id="stopBtn" class="secondary" style="flex: 1;" disabled>Stop</button>
+  </div>
+
+  <button id="exportBtn" class="secondary">Export Result SVG</button>
+
+  <div id="stats">
+    Status: <b>Ready</b><br>
+    Circles Packed: <b>0</b><br>
+    Packing Density: <b>0.0%</b><br>
+    Pockets Left: <b>-</b>
+  </div>
+</div>
+
+<div id="canvas-container">
+  <svg id="viewport" viewBox="0 0 500 500">
+    <g id="layer-boundary"></g>
+    <g id="layer-circles"></g>
+  </svg>
+</div>
+
+<svg id="helper-svg" style="position:absolute; width:0; height:0; visibility:hidden;"></svg>
+
+<script>
+const DEFAULT_PATH = "M406.817,270.87c27.943,13.548,45.724,9.738,67.74,15.241,41.067-21.169,139.469-20.577,151.593,21.978,33.015,13.96,43.597,29.122,41.465,48.725-1.318,12.122-4.299,17.374-9.314,22.862-3.626,11.192-15.823,26.502-28.947,33.7,0,0,6.925-26.386.581-26.079-3.194.155-11.854,11.854-19.475,20.322,0,12.278,2.54,29.213,3.81,31.33s7.286-7.588,10.584-8.467c6.351-1.693,13.721,51.227-19.475,63.083-27.83,9.939-59.579-2.818-81.288-23.285-21.522-20.291-54.889-49.686-108.234-55.326,13.351-7.892,20.394-10.286,30.351-13.684-21.766-7.373-49.552-15.665-85.115-12.278,14.745-20.408,50.052-51.442,61.06-59.486-26.329-20.891-15.336-58.635-15.336-58.635Z";
+
+let polygon = [];
+let bbox = null;
+let shapeArea = 0;
+let rawPathD = "";
+let originalViewBox = "0 0 500 500";
+let baseStrokeWidth = 1;
+let sdf = null;
+
+// Packing State
+let circles = [];
+let activeCircle = null;
+let preProbeSnapshot = null; // Full snapshot of all circles before probing a void
+let pocketCandidates = [];
+let needsRescan = true;
+let isRunning = false;
+let animId = null;
+let sharedGrid = null;
+
+const viewport = document.getElementById('viewport');
+const layerBoundary = document.getElementById('layer-boundary');
+const layerCircles = document.getElementById('layer-circles');
+const statsDiv = document.getElementById('stats');
+const radSlider = document.getElementById('targetRadius');
+const speedSlider = document.getElementById('speed');
+
+const speedLabels = ["Slow", "Normal", "Fast", "Turbo", "Instant"];
+radSlider.oninput = () => document.getElementById('radVal').textContent = radSlider.value;
+speedSlider.oninput = () => document.getElementById('speedVal').textContent = speedLabels[speedSlider.value - 1];
+
+// --- GEOMETRY & FAST SDF PRECOMPUTATION ---
+
+function parseAndLoadSVG(inputStr) {
+  stopPacking();
+  let pathD = "";
+  let vb = null;
+
+  if (inputStr.includes("<svg") || inputStr.includes("<path")) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(inputStr, "image/svg+xml");
+    const svgEl = doc.querySelector("svg");
+    const pathEl = doc.querySelector("path");
+    if (!pathEl) {
+      alert("No <path> element found in SVG.");
+      return;
+    }
+    pathD = pathEl.getAttribute("d");
+    if (svgEl && svgEl.getAttribute("viewBox")) {
+      vb = svgEl.getAttribute("viewBox");
+    }
+  } else {
+    pathD = inputStr.trim();
+  }
+
+  rawPathD = pathD;
+  const helper = document.getElementById('helper-svg');
+  helper.innerHTML = `<path id="temp-path" d="${pathD}"/>`;
+  const tempPath = document.getElementById('temp-path');
+
+  let totalLen;
+  try {
+    totalLen = tempPath.getTotalLength();
+  } catch (e) {
+    alert("Invalid SVG path data.");
+    return;
+  }
+  if (totalLen === 0) return;
+
+  const numSamples = Math.min(1200, Math.max(300, Math.ceil(totalLen / 1.5)));
+  polygon = [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+
+  for (let i = 0; i < numSamples; i++) {
+    const pt = tempPath.getPointAtLength((i / numSamples) * totalLen);
+    polygon.push({ x: pt.x, y: pt.y });
+    if (pt.x < minX) minX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+
+  let area = 0;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    area += (polygon[j].x + polygon[i].x) * (polygon[j].y - polygon[i].y);
+  }
+  shapeArea = Math.abs(area) * 0.5;
+  bbox = { minX, minY, maxX, maxY };
+
+  const width = maxX - minX;
+  const height = maxY - minY;
+  const maxSpan = Math.max(width, height);
+  baseStrokeWidth = Math.max(0.3, maxSpan * 0.003);
+
+  if (!vb) {
+    const pad = maxSpan * 0.08;
+    vb = `${(minX - pad).toFixed(2)} ${(minY - pad).toFixed(2)} ${(width + pad * 2).toFixed(2)} ${(height + pad * 2).toFixed(2)}`;
+  }
+  originalViewBox = vb;
+  viewport.setAttribute("viewBox", vb);
+
+  buildSDF();
+
+  circles = [];
+  activeCircle = null;
+  preProbeSnapshot = null;
+  pocketCandidates = [];
+  layerBoundary.innerHTML = "";
+  render();
+  updateStats("Ready");
+}
+
+function rawIsPointInside(px, py) {
+  if (px < bbox.minX || px > bbox.maxX || py < bbox.minY || py > bbox.maxY) return false;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x, yi = polygon[i].y;
+    const xj = polygon[j].x, yj = polygon[j].y;
+    if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-12) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+function rawClosestBoundary(px, py) {
+  let minDistSq = Infinity;
+  let cx = px, cy = py;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const ax = polygon[j].x, ay = polygon[j].y;
+    const bx = polygon[i].x, by = polygon[i].y;
+    const dx = bx - ax, dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let t = lenSq === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / lenSq;
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    const tx = ax + t * dx;
+    const ty = ay + t * dy;
+    const dSq = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+    if (dSq < minDistSq) {
+      minDistSq = dSq;
+      cx = tx; cy = ty;
+    }
+  }
+  return { x: cx, y: cy, dist: Math.sqrt(minDistSq) };
+}
+
+function buildSDF() {
+  const pad = 16;
+  const minX = bbox.minX - pad;
+  const minY = bbox.minY - pad;
+  const width = (bbox.maxX - bbox.minX) + pad * 2;
+  const height = (bbox.maxY - bbox.minY) + pad * 2;
+
+  const maxDim = 160;
+  const scale = maxDim / Math.max(width, height);
+  const cols = Math.ceil(width * scale) + 1;
+  const rows = Math.ceil(height * scale) + 1;
+  const cellW = width / (cols - 1);
+  const cellH = height / (rows - 1);
+
+  const distGrid = new Float32Array(cols * rows);
+  const normX = new Float32Array(cols * rows);
+  const normY = new Float32Array(cols * rows);
+
+  for (let r = 0; r < rows; r++) {
+    const y = minY + r * cellH;
+    for (let c = 0; c < cols; c++) {
+      const x = minX + c * cellW;
+      const idx = r * cols + c;
+      const inside = rawIsPointInside(x, y);
+      const wall = rawClosestBoundary(x, y);
+      distGrid[idx] = inside ? wall.dist : -wall.dist;
+
+      let vx = inside ? (x - wall.x) : (wall.x - x);
+      let vy = inside ? (y - wall.y) : (wall.y - y);
+      const len = Math.hypot(vx, vy) || 1;
+      normX[idx] = vx / len;
+      normY[idx] = vy / len;
+    }
+  }
+
+  sdf = { minX, minY, cellW, cellH, cols, rows, distGrid, normX, normY };
+}
+
+function querySDF(x, y) {
+  const fx = (x - sdf.minX) / sdf.cellW;
+  const fy = (y - sdf.minY) / sdf.cellH;
+  const c0 = fx < 0 ? 0 : (fx > sdf.cols - 2 ? sdf.cols - 2 : Math.floor(fx));
+  const r0 = fy < 0 ? 0 : (fy > sdf.rows - 2 ? sdf.rows - 2 : Math.floor(fy));
+  const tx = Math.max(0, Math.min(1, fx - c0));
+  const ty = Math.max(0, Math.min(1, fy - r0));
+
+  const i00 = r0 * sdf.cols + c0;
+  const i10 = i00 + 1;
+  const i01 = i00 + sdf.cols;
+  const i11 = i01 + 1;
+
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+
+  const dist = sdf.distGrid[i00] * w00 + sdf.distGrid[i10] * w10 + sdf.distGrid[i01] * w01 + sdf.distGrid[i11] * w11;
+  let nx = sdf.normX[i00] * w00 + sdf.normX[i10] * w10 + sdf.normX[i01] * w01 + sdf.normX[i11] * w11;
+  let ny = sdf.normY[i00] * w00 + sdf.normY[i10] * w10 + sdf.normY[i01] * w01 + sdf.normY[i11] * w11;
+  const nLen = Math.hypot(nx, ny) || 1;
+
+  return { dist, nx: nx / nLen, ny: ny / nLen };
+}
+
+// --- SPATIAL HASH GRID ---
+
+class SpatialGrid {
+  constructor(cellSize) {
+    this.cellSize = cellSize;
+    this.buckets = new Map();
+  }
+  clear() {
+    this.buckets.clear();
+  }
+  _key(cx, cy) {
+    return (cx + 32768) * 65536 + (cy + 32768);
+  }
+  insert(index, x, y) {
+    const cx = Math.floor(x / this.cellSize);
+    const cy = Math.floor(y / this.cellSize);
+    const k = this._key(cx, cy);
+    let list = this.buckets.get(k);
+    if (!list) {
+      list = [];
+      this.buckets.set(k, list);
+    }
+    list.push(index);
+  }
+  query(x, y, callback) {
+    const cx = Math.floor(x / this.cellSize);
+    const cy = Math.floor(y / this.cellSize);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const list = this.buckets.get(this._key(cx + dx, cy + dy));
+        if (list) {
+          for (let i = 0; i < list.length; i++) {
+            callback(list[i]);
+          }
+        }
+      }
+    }
+  }
+}
+
+function getClearance(px, py) {
+  const wallDist = querySDF(px, py).dist;
+  if (wallDist <= 0) return -1;
+  let maxR = wallDist;
+
+  sharedGrid.query(px, py, (i) => {
+    const c = circles[i];
+    const dx = px - c.x;
+    const dy = py - c.y;
+    const d = Math.sqrt(dx * dx + dy * dy) - c.r;
+    if (d < maxR) maxR = d;
+  });
+
+  return maxR > 0 ? maxR : -1;
+}
+
+// --- SNAPSHOT & ROLLBACK HELPERS ---
+
+function takeSnapshot() {
+  const snap = new Float64Array(circles.length * 2);
+  for (let i = 0; i < circles.length; i++) {
+    snap[i * 2] = circles[i].x;
+    snap[i * 2 + 1] = circles[i].y;
+  }
+  return snap;
+}
+
+function restoreSnapshot(snap) {
+  if (!snap) return;
+  for (let i = 0; i < circles.length; i++) {
+    circles[i].x = snap[i * 2];
+    circles[i].y = snap[i * 2 + 1];
+  }
+  sharedGrid.clear();
+  for (let i = 0; i < circles.length; i++) {
+    sharedGrid.insert(i, circles[i].x, circles[i].y);
+  }
+}
+
+// --- VOID FINDING & RIGID-BODY INFLATION ---
+
+function buildPocketQueue() {
+  const targetR = parseFloat(radSlider.value);
+  const step = Math.max(1.8, targetR * 0.4);
+  const rawPeaks = [];
+
+  sharedGrid.clear();
+  for (let i = 0; i < circles.length; i++) sharedGrid.insert(i, circles[i].x, circles[i].y);
+
+  for (let y = bbox.minY + step * 0.5; y < bbox.maxY; y += step) {
+    for (let x = bbox.minX + step * 0.5; x < bbox.maxX; x += step) {
+      let r = getClearance(x, y);
+      if (r <= 0.35) continue;
+
+      let cx = x, cy = y;
+      let climbStep = Math.max(0.4, r * 0.4);
+      for (let iter = 0; iter < 12; iter++) {
+        let moved = false;
+        const dirs = [[1,0],[-1,0],[0,1],[0,-1],[0.707,0.707],[-0.707,0.707],[0.707,-0.707],[-0.707,-0.707]];
+        for (let d = 0; d < 8; d++) {
+          const nx = cx + dirs[d][0] * climbStep;
+          const ny = cy + dirs[d][1] * climbStep;
+          const nr = getClearance(nx, ny);
+          if (nr > r) {
+            r = nr; cx = nx; cy = ny;
+            moved = true;
+          }
+        }
+        if (!moved) climbStep *= 0.5;
+      }
+
+      rawPeaks.push({ x: cx, y: cy, r: Math.min(r, targetR) });
+    }
+  }
+
+  rawPeaks.sort((a, b) => b.r - a.r);
+
+  const unique = [];
+  const mergeDist = targetR * 0.65;
+  for (let i = 0; i < rawPeaks.length; i++) {
+    const p = rawPeaks[i];
+    let duplicate = false;
+    for (let j = 0; j < unique.length; j++) {
+      if (Math.hypot(p.x - unique[j].x, p.y - unique[j].y) < mergeDist) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) unique.push(p);
+  }
+
+  return unique;
+}
+
+function relaxRigidBodies(growCircle) {
+  const all = [...circles, growCircle];
+  const n = all.length;
+  const maxIters = 36;
+
+  for (let iter = 0; iter < maxIters; iter++) {
+    let maxOverlap = 0;
+    sharedGrid.clear();
+    for (let i = 0; i < n; i++) sharedGrid.insert(i, all[i].x, all[i].y);
+
+    // 1. Circle-to-Circle rigid repulsion
+    for (let i = 0; i < n; i++) {
+      const c1 = all[i];
+      sharedGrid.query(c1.x, c1.y, (j) => {
+        if (j <= i) return;
+        const c2 = all[j];
+        let dx = c2.x - c1.x;
+        let dy = c2.y - c1.y;
+        let distSq = dx * dx + dy * dy;
+        const minDist = c1.r + c2.r;
+
+        if (distSq < minDist * minDist) {
+          let dist = Math.sqrt(distSq);
+          const overlap = minDist - dist;
+          if (overlap > maxOverlap) maxOverlap = overlap;
+
+          if (dist < 1e-6) {
+            dx = (Math.random() - 0.5) * 0.01;
+            dy = (Math.random() - 0.5) * 0.01;
+            dist = Math.hypot(dx, dy);
+          }
+
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const push = overlap * 0.52;
+          c1.x -= nx * push;
+          c1.y -= ny * push;
+          c2.x += nx * push;
+          c2.y += ny * push;
+        }
+      });
+    }
+
+    // 2. Rigid Boundary containment
+    for (let i = 0; i < n; i++) {
+      const c = all[i];
+      const wall = querySDF(c.x, c.y);
+      if (wall.dist < c.r) {
+        const overlap = c.r - wall.dist;
+        if (overlap > maxOverlap) maxOverlap = overlap;
+        c.x += wall.nx * overlap;
+        c.y += wall.ny * overlap;
+      }
+    }
+
+    if (maxOverlap < 0.01) return true;
+  }
+
+  // Strict rigidity check
+  const tol = 0.06;
+  sharedGrid.clear();
+  for (let i = 0; i < n; i++) sharedGrid.insert(i, all[i].x, all[i].y);
+
+  for (let i = 0; i < n; i++) {
+    const c = all[i];
+    if (querySDF(c.x, c.y).dist < c.r - tol) return false;
+    let overlapFound = false;
+    sharedGrid.query(c.x, c.y, (j) => {
+      if (j <= i || overlapFound) return;
+      const c2 = all[j];
+      const minDist = c.r + c2.r - tol;
+      const dx = c.x - c2.x;
+      const dy = c.y - c2.y;
+      if (dx * dx + dy * dy < minDist * minDist) overlapFound = true;
+    });
+    if (overlapFound) return false;
+  }
+
+  return true;
+}
+
+// Gentle final settling pass to eliminate floating / single-touch circles
+function settlePacking() {
+  const n = circles.length;
+  if (n < 2) return;
+
+  // Compute centroid of the shape to gently pull loose circles inward toward neighbors
+  let cx = 0, cy = 0;
+  for (let i = 0; i < polygon.length; i++) {
+    cx += polygon[i].x;
+    cy += polygon[i].y;
+  }
+  cx /= polygon.length;
+  cy /= polygon.length;
+
+  const targetR = parseFloat(radSlider.value);
+
+  for (let pass = 0; pass < 40; pass++) {
+    // Apply tiny cohesive pull toward centroid
+    for (let i = 0; i < n; i++) {
+      const c = circles[i];
+      const dx = cx - c.x;
+      const dy = cy - c.y;
+      const d = Math.hypot(dx, dy) || 1;
+      c.x += (dx / d) * 0.08;
+      c.y += (dy / d) * 0.08;
+    }
+
+    // Resolve all rigid constraints strictly
+    for (let iter = 0; iter < 15; iter++) {
+      sharedGrid.clear();
+      for (let i = 0; i < n; i++) sharedGrid.insert(i, circles[i].x, circles[i].y);
+
+      for (let i = 0; i < n; i++) {
+        const c1 = circles[i];
+        sharedGrid.query(c1.x, c1.y, (j) => {
+          if (j <= i) return;
+          const c2 = circles[j];
+          const dx = c2.x - c1.x;
+          const dy = c2.y - c1.y;
+          const distSq = dx * dx + dy * dy;
+          const minDist = c1.r + c2.r;
+          if (distSq < minDist * minDist) {
+            const dist = Math.sqrt(distSq) || 1e-5;
+            const push = (minDist - dist) * 0.5;
+            c1.x -= (dx / dist) * push;
+            c1.y -= (dy / dist) * push;
+            c2.x += (dx / dist) * push;
+            c2.y += (dy / dist) * push;
+          }
+        });
+      }
+
+      for (let i = 0; i < n; i++) {
+        const c = circles[i];
+        const wall = querySDF(c.x, c.y);
+        if (wall.dist < c.r) {
+          const overlap = c.r - wall.dist;
+          c.x += wall.nx * overlap;
+          c.y += wall.ny * overlap;
+        }
+      }
+    }
+  }
+}
+
+function stepPacking() {
+  const targetR = parseFloat(radSlider.value);
+
+  if (!activeCircle) {
+    if (pocketCandidates.length === 0) {
+      if (needsRescan) {
+        pocketCandidates = buildPocketQueue();
+        needsRescan = false;
+      }
+      if (pocketCandidates.length === 0) {
+        settlePacking();
+        finishPacking();
+        return;
+      }
+    }
+
+    const cand = pocketCandidates.shift();
+    const currentR = getClearance(cand.x, cand.y);
+    if (currentR <= 0.3) return;
+
+    // Save exact coordinates of ALL circles BEFORE probing this void
+    preProbeSnapshot = takeSnapshot();
+    activeCircle = { x: cand.x, y: cand.y, r: Math.min(currentR, targetR) };
+
+    if (activeCircle.r >= targetR - 0.005) {
+      activeCircle.r = targetR;
+      circles.push(activeCircle);
+      sharedGrid.insert(circles.length - 1, activeCircle.x, activeCircle.y);
+      activeCircle = null;
+      preProbeSnapshot = null;
+      needsRescan = true;
+      pocketCandidates = [];
+      return;
+    }
+  }
+
+  const growStep = Math.max(0.15, targetR * 0.04);
+  activeCircle.r = Math.min(targetR, activeCircle.r + growStep);
+
+  const ok = relaxRigidBodies(activeCircle);
+
+  if (!ok) {
+    // Discard failed probe AND restore ALL existing circles to their exact pre-probe positions
+    restoreSnapshot(preProbeSnapshot);
+    activeCircle = null;
+    preProbeSnapshot = null;
+  } else if (activeCircle.r >= targetR - 0.001) {
+    // Successfully reached target radius! Lock in and rescan voids
+    activeCircle.r = targetR;
+    circles.push(activeCircle);
+    sharedGrid.insert(circles.length - 1, activeCircle.x, activeCircle.y);
+    activeCircle = null;
+    preProbeSnapshot = null;
+    needsRescan = true;
+    pocketCandidates = [];
+  }
+}
+
+// --- TIME-BUDGETED 60FPS MAIN LOOP ---
+
+function loop() {
+  if (!isRunning) return;
+
+  const speedSetting = parseInt(speedSlider.value, 10);
+  const budgetsMs = [2, 6, 14, 28, 60];
+  const budget = budgetsMs[speedSetting - 1];
+  const startTime = performance.now();
+
+  while (isRunning && (performance.now() - startTime) < budget) {
+    stepPacking();
+  }
+
+  render();
+  if (isRunning) {
+    updateStats("Running...");
+    animId = requestAnimationFrame(loop);
+  }
+}
+
+function render() {
+  if (layerBoundary.children.length === 0 && rawPathD) {
+    layerBoundary.innerHTML = `<path d="${rawPathD}" fill="none" stroke="#60a5fa" stroke-width="${baseStrokeWidth.toFixed(2)}"/>`;
+  }
+
+  let circlesHTML = "";
+  const circleStroke = Math.max(0.2, baseStrokeWidth * 0.5).toFixed(2);
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i];
+    circlesHTML += `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${c.r.toFixed(1)}" fill="#3b82f6" fill-opacity="0.28" stroke="#93c5fd" stroke-width="${circleStroke}"/>`;
+  }
+  if (activeCircle) {
+    circlesHTML += `<circle cx="${activeCircle.x.toFixed(1)}" cy="${activeCircle.y.toFixed(1)}" r="${activeCircle.r.toFixed(1)}" fill="#f59e0b" fill-opacity="0.55" stroke="#fbbf24" stroke-width="${baseStrokeWidth.toFixed(2)}"/>`;
+  }
+  layerCircles.innerHTML = circlesHTML;
+}
+
+function updateStats(status) {
+  const R = parseFloat(radSlider.value);
+  const packedArea = circles.length * Math.PI * R * R;
+  const density = shapeArea > 0 ? Math.min(100, (packedArea / shapeArea) * 100) : 0;
+
+  statsDiv.innerHTML = `
+    Status: <b>${status}</b><br>
+    Circles Packed: <b>${circles.length}</b><br>
+    Packing Density: <b>${density.toFixed(1)}%</b><br>
+    Pockets Left: <b>${isRunning ? pocketCandidates.length : "-"}</b>
+  `;
+}
+
+function startPacking() {
+  if (polygon.length === 0) return;
+  const R = parseFloat(radSlider.value);
+  circles = [];
+  activeCircle = null;
+  preProbeSnapshot = null;
+  pocketCandidates = [];
+  needsRescan = true;
+  sharedGrid = new SpatialGrid(R * 2.1);
+  layerBoundary.innerHTML = "";
+  isRunning = true;
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('stopBtn').disabled = false;
+  loop();
+}
+
+function stopPacking() {
+  isRunning = false;
+  if (preProbeSnapshot) {
+    restoreSnapshot(preProbeSnapshot);
+    preProbeSnapshot = null;
+  }
+  activeCircle = null;
+  if (animId) cancelAnimationFrame(animId);
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('stopBtn').disabled = true;
+  render();
+  updateStats("Stopped");
+}
+
+function finishPacking() {
+  isRunning = false;
+  activeCircle = null;
+  preProbeSnapshot = null;
+  document.getElementById('startBtn').disabled = false;
+  document.getElementById('stopBtn').disabled = true;
+  render();
+  updateStats("Complete (Maximal Packing)");
+}
+
+// --- EVENT LISTENERS & EXPORT ---
+
+document.getElementById('startBtn').onclick = startPacking;
+document.getElementById('stopBtn').onclick = stopPacking;
+
+document.getElementById('loadTextBtn').onclick = () => {
+  const val = document.getElementById('svgInput').value;
+  if (val.trim()) parseAndLoadSVG(val);
+};
+
+document.getElementById('svgFile').onchange = (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => parseAndLoadSVG(ev.target.result);
+  reader.readAsText(file);
+};
+
+document.getElementById('exportBtn').onclick = () => {
+  const circleTags = circles.map(c =>
+    `  <circle cx="${c.x.toFixed(3)}" cy="${c.y.toFixed(3)}" r="${c.r.toFixed(3)}" fill="none" stroke="#000000" stroke-width="${(baseStrokeWidth * 0.5).toFixed(3)}"/>`
+  ).join("\n");
+
+  const svgOutput = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://w3.org" viewBox="${originalViewBox}">
+  <path d="${rawPathD}" fill="none" stroke="#000000" stroke-width="${baseStrokeWidth.toFixed(3)}"/>
+${circleTags}
+</svg>`;
+
+  const blob = new Blob([svgOutput], { type: "image/svg+xml" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "packed_circles.svg";
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
+parseAndLoadSVG(DEFAULT_PATH);
+</script>
+</body>
+</html>
