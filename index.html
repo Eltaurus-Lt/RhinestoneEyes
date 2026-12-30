@@ -26,7 +26,7 @@
   h2 { margin: 0 0 5px 0; font-size: 1.2rem; color: #fff; }
   .control-group { display: flex; flex-direction: column; gap: 5px; }
   label { font-size: 0.85rem; color: #aaa; display: flex; justify-content: space-between; }
-  input[type="range"], input[type="file"], textarea {
+  input[type="range"], input[type="file"] {
     background: #2a2a2a;
     border: 1px solid #444;
     color: #fff;
@@ -34,7 +34,6 @@
     border-radius: 4px;
     font-family: inherit;
   }
-  textarea { height: 70px; font-family: monospace; font-size: 0.75rem; resize: vertical; }
   button {
     background: #2563eb;
     color: white;
@@ -85,14 +84,13 @@
   </div>
 
   <div class="control-group">
-    <label>Or Paste SVG / Path <code>d</code></label>
-    <textarea id="svgInput" placeholder="Paste full <svg> or just path d='...'"></textarea>
-    <button class="secondary" id="loadTextBtn">Load Input</button>
+    <label>Target Radius <span id="radVal">8</span>px</label>
+    <input type="range" id="targetRadius" min="2" max="40" step="0.5" value="8">
   </div>
 
   <div class="control-group">
-    <label>Target Radius <span id="radVal">8</span>px</label>
-    <input type="range" id="targetRadius" min="2" max="40" step="0.5" value="8">
+    <label>Initial Hex Spacing <span id="hexVal">1.25</span>× D</label>
+    <input type="range" id="hexSpacing" min="1.0" max="2.0" step="0.05" value="1.25">
   </div>
 
   <div class="control-group">
@@ -138,7 +136,7 @@ let sdf = null;
 // Packing State
 let circles = [];
 let activeCircle = null;
-let preProbeSnapshot = null; // Full snapshot of all circles before probing a void
+let preProbeSnapshot = null;
 let pocketCandidates = [];
 let needsRescan = true;
 let isRunning = false;
@@ -150,10 +148,12 @@ const layerBoundary = document.getElementById('layer-boundary');
 const layerCircles = document.getElementById('layer-circles');
 const statsDiv = document.getElementById('stats');
 const radSlider = document.getElementById('targetRadius');
+const hexSlider = document.getElementById('hexSpacing');
 const speedSlider = document.getElementById('speed');
 
 const speedLabels = ["Slow", "Normal", "Fast", "Turbo", "Instant"];
 radSlider.oninput = () => document.getElementById('radVal').textContent = radSlider.value;
+hexSlider.oninput = () => document.getElementById('hexVal').textContent = parseFloat(hexSlider.value).toFixed(2);
 speedSlider.oninput = () => document.getElementById('speedVal').textContent = speedLabels[speedSlider.value - 1];
 
 // --- GEOMETRY & FAST SDF PRECOMPUTATION ---
@@ -414,6 +414,32 @@ function restoreSnapshot(snap) {
   }
 }
 
+// --- INITIAL HEXAGONAL LATTICE SEEDING ---
+
+function seedHexGrid() {
+  const R = parseFloat(radSlider.value);
+  const mult = parseFloat(hexSlider.value);
+  const spacing = mult * 2 * R;
+  const rowHeight = spacing * (Math.sqrt(3) / 2);
+
+  circles = [];
+  sharedGrid.clear();
+
+  let row = 0;
+  for (let y = bbox.minY + R; y <= bbox.maxY - R; y += rowHeight) {
+    const offsetX = (row % 2 === 1) ? spacing * 0.5 : 0;
+    for (let x = bbox.minX + R + offsetX; x <= bbox.maxX - R; x += spacing) {
+      // Check if circle fits completely inside the boundary contour
+      if (querySDF(x, y).dist >= R) {
+        const idx = circles.length;
+        circles.push({ x, y, r: R });
+        sharedGrid.insert(idx, x, y);
+      }
+    }
+    row++;
+  }
+}
+
 // --- VOID FINDING & RIGID-BODY INFLATION ---
 
 function buildPocketQueue() {
@@ -555,7 +581,6 @@ function settlePacking() {
   const n = circles.length;
   if (n < 2) return;
 
-  // Compute centroid of the shape to gently pull loose circles inward toward neighbors
   let cx = 0, cy = 0;
   for (let i = 0; i < polygon.length; i++) {
     cx += polygon[i].x;
@@ -564,10 +589,7 @@ function settlePacking() {
   cx /= polygon.length;
   cy /= polygon.length;
 
-  const targetR = parseFloat(radSlider.value);
-
   for (let pass = 0; pass < 40; pass++) {
-    // Apply tiny cohesive pull toward centroid
     for (let i = 0; i < n; i++) {
       const c = circles[i];
       const dx = cx - c.x;
@@ -577,7 +599,6 @@ function settlePacking() {
       c.y += (dy / d) * 0.08;
     }
 
-    // Resolve all rigid constraints strictly
     for (let iter = 0; iter < 15; iter++) {
       sharedGrid.clear();
       for (let i = 0; i < n; i++) sharedGrid.insert(i, circles[i].x, circles[i].y);
@@ -635,7 +656,6 @@ function stepPacking() {
     const currentR = getClearance(cand.x, cand.y);
     if (currentR <= 0.3) return;
 
-    // Save exact coordinates of ALL circles BEFORE probing this void
     preProbeSnapshot = takeSnapshot();
     activeCircle = { x: cand.x, y: cand.y, r: Math.min(currentR, targetR) };
 
@@ -657,12 +677,10 @@ function stepPacking() {
   const ok = relaxRigidBodies(activeCircle);
 
   if (!ok) {
-    // Discard failed probe AND restore ALL existing circles to their exact pre-probe positions
     restoreSnapshot(preProbeSnapshot);
     activeCircle = null;
     preProbeSnapshot = null;
   } else if (activeCircle.r >= targetR - 0.001) {
-    // Successfully reached target radius! Lock in and rescan voids
     activeCircle.r = targetR;
     circles.push(activeCircle);
     sharedGrid.insert(circles.length - 1, activeCircle.x, activeCircle.y);
@@ -727,13 +745,17 @@ function updateStats(status) {
 function startPacking() {
   if (polygon.length === 0) return;
   const R = parseFloat(radSlider.value);
-  circles = [];
   activeCircle = null;
   preProbeSnapshot = null;
   pocketCandidates = [];
   needsRescan = true;
   sharedGrid = new SpatialGrid(R * 2.1);
   layerBoundary.innerHTML = "";
+
+  // Instant Hex Grid Seeding
+  seedHexGrid();
+  render();
+
   isRunning = true;
   document.getElementById('startBtn').disabled = true;
   document.getElementById('stopBtn').disabled = false;
@@ -769,11 +791,6 @@ function finishPacking() {
 document.getElementById('startBtn').onclick = startPacking;
 document.getElementById('stopBtn').onclick = stopPacking;
 
-document.getElementById('loadTextBtn').onclick = () => {
-  const val = document.getElementById('svgInput').value;
-  if (val.trim()) parseAndLoadSVG(val);
-};
-
 document.getElementById('svgFile').onchange = (e) => {
   const file = e.target.files[0];
   if (!file) return;
@@ -783,12 +800,13 @@ document.getElementById('svgFile').onchange = (e) => {
 };
 
 document.getElementById('exportBtn').onclick = () => {
+  const svgNs = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
   const circleTags = circles.map(c =>
     `  <circle cx="${c.x.toFixed(3)}" cy="${c.y.toFixed(3)}" r="${c.r.toFixed(3)}" fill="none" stroke="#000000" stroke-width="${(baseStrokeWidth * 0.5).toFixed(3)}"/>`
   ).join("\n");
 
   const svgOutput = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://w3.org" viewBox="${originalViewBox}">
+<svg xmlns="${svgNs}" viewBox="${originalViewBox}">
   <path d="${rawPathD}" fill="none" stroke="#000000" stroke-width="${baseStrokeWidth.toFixed(3)}"/>
 ${circleTags}
 </svg>`;
