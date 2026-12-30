@@ -109,13 +109,13 @@
   </div>
 
   <div class="control-group">
-    <label>Image Size (Max Span) <span id="sizeVal">4.0 cm</span></label>
-    <input type="range" id="imageSizeCm" min="0.5" max="12.0" step="0.5" value="4.0">
+    <label>Image Size (Max Span) <span id="sizeVal">5.0 cm</span></label>
+    <input type="range" id="imageSizeCm" min="0.5" max="12.0" step="0.5" value="5.0">
   </div>
 
   <div class="control-group">
-    <label>Circle Diameter <span id="diamVal">5.0 mm</span></label>
-    <input type="range" id="targetDiameterMm" min="0.5" max="10.0" step="0.1" value="5.0">
+    <label>Circle Diameter <span id="diamVal">3.0 mm</span></label>
+    <input type="range" id="targetDiameterMm" min="0.5" max="10.0" step="0.1" value="3.0">
   </div>
 
   <div class="control-group">
@@ -140,7 +140,7 @@
     Pockets Left: <b>-</b>
   </div>
 
-  <button id="exportBtn" class="secondary">Export Result SVG</button>
+  <button id="exportBtn" class="secondary">Export</button>
 </div>
 
 <div id="canvas-container">
@@ -233,7 +233,6 @@ speedSlider.oninput = () => {
 toggleOutlineBtn.onclick = () => {
   showOutline = !showOutline;
   layerBoundary.style.display = showOutline ? "inline" : "none";
-  // Crossed eye when outline is currently visible (click to hide); open eye when hidden (click to show)
   document.getElementById('icon-eye-off').style.display = showOutline ? "block" : "none";
   document.getElementById('icon-eye-on').style.display = showOutline ? "none" : "block";
   toggleOutlineBtn.title = showOutline ? "Hide Input Outline" : "Show Input Outline";
