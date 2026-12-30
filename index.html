@@ -14,18 +14,19 @@
     overflow: hidden;
   }
   #sidebar {
-    width: 310px;
+    width: 315px;
     background: #1e1e1e;
     padding: 20px;
     border-right: 1px solid #333;
     display: flex;
     flex-direction: column;
-    gap: 15px;
+    gap: 14px;
     overflow-y: auto;
   }
-  h2 { margin: 0 0 5px 0; font-size: 1.2rem; color: #fff; }
+  h2 { margin: 0 0 4px 0; font-size: 1.2rem; color: #fff; }
   .control-group { display: flex; flex-direction: column; gap: 5px; }
   label { font-size: 0.85rem; color: #aaa; display: flex; justify-content: space-between; }
+  label span { color: #fff; font-weight: 600; }
   input[type="range"], input[type="file"] {
     background: #2a2a2a;
     border: 1px solid #444;
@@ -84,12 +85,17 @@
   </div>
 
   <div class="control-group">
-    <label>Target Radius <span id="radVal">8</span>px</label>
-    <input type="range" id="targetRadius" min="2" max="40" step="0.5" value="8">
+    <label>Image Size (Max Span) <span id="sizeVal">4.0 cm</span></label>
+    <input type="range" id="imageSizeCm" min="0.5" max="30.0" step="0.5" value="4.0">
   </div>
 
   <div class="control-group">
-    <label>Initial Hex Spacing <span id="hexVal">1.25</span>× D</label>
+    <label>Target Radius <span id="radVal">5.0 mm</span></label>
+    <input type="range" id="targetRadiusMm" min="0.5" max="10.0" step="0.1" value="5.0">
+  </div>
+
+  <div class="control-group">
+    <label>Initial Hex Spacing <span id="hexVal">1.25× D</span></label>
     <input type="range" id="hexSpacing" min="1.0" max="2.0" step="0.05" value="1.25">
   </div>
 
@@ -103,6 +109,7 @@
     <button id="stopBtn" class="secondary" style="flex: 1;" disabled>Stop</button>
   </div>
 
+  <button id="toggleOutlineBtn" class="secondary">Hide Input Outline</button>
   <button id="exportBtn" class="secondary">Export Result SVG</button>
 
   <div id="stats">
@@ -117,6 +124,7 @@
   <svg id="viewport" viewBox="0 0 500 500">
     <g id="layer-boundary"></g>
     <g id="layer-circles"></g>
+    <g id="layer-ruler"></g>
   </svg>
 </div>
 
@@ -138,7 +146,9 @@ let circles = [];
 let activeCircle = null;
 let preProbeSnapshot = null;
 let pocketCandidates = [];
+let failedPocketHistory = []; // Stores {x, y} of pockets that failed in the current pass
 let needsRescan = true;
+let showOutline = true;
 let isRunning = false;
 let animId = null;
 let sharedGrid = null;
@@ -146,15 +156,52 @@ let sharedGrid = null;
 const viewport = document.getElementById('viewport');
 const layerBoundary = document.getElementById('layer-boundary');
 const layerCircles = document.getElementById('layer-circles');
+const layerRuler = document.getElementById('layer-ruler');
 const statsDiv = document.getElementById('stats');
-const radSlider = document.getElementById('targetRadius');
+
+const sizeSlider = document.getElementById('imageSizeCm');
+const radSlider = document.getElementById('targetRadiusMm');
 const hexSlider = document.getElementById('hexSpacing');
 const speedSlider = document.getElementById('speed');
+const toggleOutlineBtn = document.getElementById('toggleOutlineBtn');
 
 const speedLabels = ["Slow", "Normal", "Fast", "Turbo", "Instant"];
-radSlider.oninput = () => document.getElementById('radVal').textContent = radSlider.value;
-hexSlider.oninput = () => document.getElementById('hexVal').textContent = parseFloat(hexSlider.value).toFixed(2);
-speedSlider.oninput = () => document.getElementById('speedVal').textContent = speedLabels[speedSlider.value - 1];
+
+// Convert physical mm radius into internal SVG coordinate units based on imageSizeCm
+function getTargetRadiusUnits() {
+  if (!bbox) return 8;
+  const maxSpanUnits = Math.max(bbox.maxX - bbox.minX, bbox.maxY - bbox.minY);
+  const imageSpanMm = parseFloat(sizeSlider.value) * 10.0; // cm -> mm
+  const radiusMm = parseFloat(radSlider.value);
+  return (radiusMm / imageSpanMm) * maxSpanUnits;
+}
+
+sizeSlider.oninput = () => {
+  document.getElementById('sizeVal').textContent = parseFloat(sizeSlider.value).toFixed(1) + " cm";
+  if (bbox) {
+    renderRuler();
+    updateStats(isRunning ? "Running..." : "Ready");
+  }
+};
+
+radSlider.oninput = () => {
+  document.getElementById('radVal').textContent = parseFloat(radSlider.value).toFixed(1) + " mm";
+  if (bbox) updateStats(isRunning ? "Running..." : "Ready");
+};
+
+hexSlider.oninput = () => {
+  document.getElementById('hexVal').textContent = parseFloat(hexSlider.value).toFixed(2) + "× D";
+};
+
+speedSlider.oninput = () => {
+  document.getElementById('speedVal').textContent = speedLabels[speedSlider.value - 1];
+};
+
+toggleOutlineBtn.onclick = () => {
+  showOutline = !showOutline;
+  layerBoundary.style.display = showOutline ? "inline" : "none";
+  toggleOutlineBtn.textContent = showOutline ? "Hide Input Outline" : "Show Input Outline";
+};
 
 // --- GEOMETRY & FAST SDF PRECOMPUTATION ---
 
@@ -219,12 +266,16 @@ function parseAndLoadSVG(inputStr) {
   const maxSpan = Math.max(width, height);
   baseStrokeWidth = Math.max(0.3, maxSpan * 0.003);
 
+  // Add extra bottom padding in preview viewBox to fit the physical scale ruler cleanly
+  const padSide = maxSpan * 0.08;
+  const padBottom = maxSpan * 0.18;
+  const previewVb = `${(minX - padSide).toFixed(2)} ${(minY - padSide).toFixed(2)} ${(width + padSide * 2).toFixed(2)} ${(height + padSide + padBottom).toFixed(2)}`;
+  viewport.setAttribute("viewBox", previewVb);
+
   if (!vb) {
-    const pad = maxSpan * 0.08;
-    vb = `${(minX - pad).toFixed(2)} ${(minY - pad).toFixed(2)} ${(width + pad * 2).toFixed(2)} ${(height + pad * 2).toFixed(2)}`;
+    vb = `${(minX - padSide * 0.5).toFixed(2)} ${(minY - padSide * 0.5).toFixed(2)} ${(width + padSide).toFixed(2)} ${(height + padSide).toFixed(2)}`;
   }
   originalViewBox = vb;
-  viewport.setAttribute("viewBox", vb);
 
   buildSDF();
 
@@ -232,8 +283,10 @@ function parseAndLoadSVG(inputStr) {
   activeCircle = null;
   preProbeSnapshot = null;
   pocketCandidates = [];
+  failedPocketHistory = [];
   layerBoundary.innerHTML = "";
   render();
+  renderRuler();
   updateStats("Ready");
 }
 
@@ -417,7 +470,7 @@ function restoreSnapshot(snap) {
 // --- INITIAL HEXAGONAL LATTICE SEEDING ---
 
 function seedHexGrid() {
-  const R = parseFloat(radSlider.value);
+  const R = getTargetRadiusUnits();
   const mult = parseFloat(hexSlider.value);
   const spacing = mult * 2 * R;
   const rowHeight = spacing * (Math.sqrt(3) / 2);
@@ -429,7 +482,6 @@ function seedHexGrid() {
   for (let y = bbox.minY + R; y <= bbox.maxY - R; y += rowHeight) {
     const offsetX = (row % 2 === 1) ? spacing * 0.5 : 0;
     for (let x = bbox.minX + R + offsetX; x <= bbox.maxX - R; x += spacing) {
-      // Check if circle fits completely inside the boundary contour
       if (querySDF(x, y).dist >= R) {
         const idx = circles.length;
         circles.push({ x, y, r: R });
@@ -440,11 +492,22 @@ function seedHexGrid() {
   }
 }
 
-// --- VOID FINDING & RIGID-BODY INFLATION ---
+// --- OPTIMIZED VOID FINDING & PRIORITIZED QUEUE ---
+
+function wasRecentlyFailed(x, y, threshold) {
+  const threshSq = threshold * threshold;
+  for (let i = 0; i < failedPocketHistory.length; i++) {
+    const f = failedPocketHistory[i];
+    const dx = x - f.x;
+    const dy = y - f.y;
+    if (dx * dx + dy * dy < threshSq) return true;
+  }
+  return false;
+}
 
 function buildPocketQueue() {
-  const targetR = parseFloat(radSlider.value);
-  const step = Math.max(1.8, targetR * 0.4);
+  const targetR = getTargetRadiusUnits();
+  const step = Math.max(targetR * 0.38, (bbox.maxX - bbox.minX) / 160);
   const rawPeaks = [];
 
   sharedGrid.clear();
@@ -453,10 +516,10 @@ function buildPocketQueue() {
   for (let y = bbox.minY + step * 0.5; y < bbox.maxY; y += step) {
     for (let x = bbox.minX + step * 0.5; x < bbox.maxX; x += step) {
       let r = getClearance(x, y);
-      if (r <= 0.35) continue;
+      if (r <= targetR * 0.04) continue;
 
       let cx = x, cy = y;
-      let climbStep = Math.max(0.4, r * 0.4);
+      let climbStep = Math.max(targetR * 0.04, r * 0.4);
       for (let iter = 0; iter < 12; iter++) {
         let moved = false;
         const dirs = [[1,0],[-1,0],[0,1],[0,-1],[0.707,0.707],[-0.707,0.707],[0.707,-0.707],[-0.707,-0.707]];
@@ -489,16 +552,31 @@ function buildPocketQueue() {
         break;
       }
     }
-    if (!duplicate) unique.push(p);
+    if (!duplicate) {
+      p.previouslyFailed = wasRecentlyFailed(p.x, p.y, targetR * 0.5);
+      unique.push(p);
+    }
   }
+
+  // Prioritize untested/freshly-opened pockets FIRST (sorted largest-to-smallest),
+  // and defer previously failed pockets to the END (sorted largest-to-smallest)
+  // so they are only re-checked after fresh voids have been explored.
+  unique.sort((a, b) => {
+    if (a.previouslyFailed !== b.previouslyFailed) {
+      return a.previouslyFailed ? 1 : -1;
+    }
+    return b.r - a.r;
+  });
 
   return unique;
 }
 
 function relaxRigidBodies(growCircle) {
+  const targetR = getTargetRadiusUnits();
   const all = [...circles, growCircle];
   const n = all.length;
   const maxIters = 36;
+  const settleEps = targetR * 0.0012;
 
   for (let iter = 0; iter < maxIters; iter++) {
     let maxOverlap = 0;
@@ -550,11 +628,11 @@ function relaxRigidBodies(growCircle) {
       }
     }
 
-    if (maxOverlap < 0.01) return true;
+    if (maxOverlap < settleEps) return true;
   }
 
-  // Strict rigidity check
-  const tol = 0.06;
+  // Strict rigidity check scaled to targetR
+  const tol = targetR * 0.0075;
   sharedGrid.clear();
   for (let i = 0; i < n; i++) sharedGrid.insert(i, all[i].x, all[i].y);
 
@@ -576,10 +654,10 @@ function relaxRigidBodies(growCircle) {
   return true;
 }
 
-// Gentle final settling pass to eliminate floating / single-touch circles
 function settlePacking() {
   const n = circles.length;
   if (n < 2) return;
+  const targetR = getTargetRadiusUnits();
 
   let cx = 0, cy = 0;
   for (let i = 0; i < polygon.length; i++) {
@@ -589,14 +667,16 @@ function settlePacking() {
   cx /= polygon.length;
   cy /= polygon.length;
 
+  const pullStep = targetR * 0.01;
+
   for (let pass = 0; pass < 40; pass++) {
     for (let i = 0; i < n; i++) {
       const c = circles[i];
       const dx = cx - c.x;
       const dy = cy - c.y;
       const d = Math.hypot(dx, dy) || 1;
-      c.x += (dx / d) * 0.08;
-      c.y += (dy / d) * 0.08;
+      c.x += (dx / d) * pullStep;
+      c.y += (dy / d) * pullStep;
     }
 
     for (let iter = 0; iter < 15; iter++) {
@@ -637,7 +717,7 @@ function settlePacking() {
 }
 
 function stepPacking() {
-  const targetR = parseFloat(radSlider.value);
+  const targetR = getTargetRadiusUnits();
 
   if (!activeCircle) {
     if (pocketCandidates.length === 0) {
@@ -654,14 +734,14 @@ function stepPacking() {
 
     const cand = pocketCandidates.shift();
     const currentR = getClearance(cand.x, cand.y);
-    if (currentR <= 0.3) return;
+    if (currentR <= targetR * 0.03) return;
 
     preProbeSnapshot = takeSnapshot();
-    activeCircle = { x: cand.x, y: cand.y, r: Math.min(currentR, targetR) };
+    activeCircle = { x: cand.x, y: cand.y, r: Math.min(currentR, targetR), spawnX: cand.x, spawnY: cand.y };
 
-    if (activeCircle.r >= targetR - 0.005) {
+    if (activeCircle.r >= targetR * 0.999) {
       activeCircle.r = targetR;
-      circles.push(activeCircle);
+      circles.push({ x: activeCircle.x, y: activeCircle.y, r: targetR });
       sharedGrid.insert(circles.length - 1, activeCircle.x, activeCircle.y);
       activeCircle = null;
       preProbeSnapshot = null;
@@ -671,19 +751,32 @@ function stepPacking() {
     }
   }
 
-  const growStep = Math.max(0.15, targetR * 0.04);
+  const growStep = targetR * 0.04;
   activeCircle.r = Math.min(targetR, activeCircle.r + growStep);
 
   const ok = relaxRigidBodies(activeCircle);
 
   if (!ok) {
+    // Record failed pocket location so future scans defer it behind fresh pockets
+    if (!wasRecentlyFailed(activeCircle.spawnX, activeCircle.spawnY, targetR * 0.35)) {
+      failedPocketHistory.push({ x: activeCircle.spawnX, y: activeCircle.spawnY });
+    }
     restoreSnapshot(preProbeSnapshot);
     activeCircle = null;
     preProbeSnapshot = null;
-  } else if (activeCircle.r >= targetR - 0.001) {
+  } else if (activeCircle.r >= targetR * 0.999) {
     activeCircle.r = targetR;
-    circles.push(activeCircle);
+    circles.push({ x: activeCircle.x, y: activeCircle.y, r: targetR });
     sharedGrid.insert(circles.length - 1, activeCircle.x, activeCircle.y);
+
+    // Clear failed pocket records near this newly placed circle since local geometry shifted
+    const clearRadiusSq = Math.pow(targetR * 3.5, 2);
+    failedPocketHistory = failedPocketHistory.filter(f => {
+      const dx = f.x - activeCircle.x;
+      const dy = f.y - activeCircle.y;
+      return (dx * dx + dy * dy) > clearRadiusSq;
+    });
+
     activeCircle = null;
     preProbeSnapshot = null;
     needsRescan = true;
@@ -716,21 +809,67 @@ function render() {
   if (layerBoundary.children.length === 0 && rawPathD) {
     layerBoundary.innerHTML = `<path d="${rawPathD}" fill="none" stroke="#60a5fa" stroke-width="${baseStrokeWidth.toFixed(2)}"/>`;
   }
+  layerBoundary.style.display = showOutline ? "inline" : "none";
 
   let circlesHTML = "";
-  const circleStroke = Math.max(0.2, baseStrokeWidth * 0.5).toFixed(2);
+  const circleStroke = Math.max(0.15, baseStrokeWidth * 0.5).toFixed(2);
   for (let i = 0; i < circles.length; i++) {
     const c = circles[i];
-    circlesHTML += `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="${c.r.toFixed(1)}" fill="#3b82f6" fill-opacity="0.28" stroke="#93c5fd" stroke-width="${circleStroke}"/>`;
+    circlesHTML += `<circle cx="${c.x.toFixed(2)}" cy="${c.y.toFixed(2)}" r="${c.r.toFixed(2)}" fill="#3b82f6" fill-opacity="0.28" stroke="#93c5fd" stroke-width="${circleStroke}"/>`;
   }
   if (activeCircle) {
-    circlesHTML += `<circle cx="${activeCircle.x.toFixed(1)}" cy="${activeCircle.y.toFixed(1)}" r="${activeCircle.r.toFixed(1)}" fill="#f59e0b" fill-opacity="0.55" stroke="#fbbf24" stroke-width="${baseStrokeWidth.toFixed(2)}"/>`;
+    circlesHTML += `<circle cx="${activeCircle.x.toFixed(2)}" cy="${activeCircle.y.toFixed(2)}" r="${activeCircle.r.toFixed(2)}" fill="#f59e0b" fill-opacity="0.55" stroke="#fbbf24" stroke-width="${baseStrokeWidth.toFixed(2)}"/>`;
   }
   layerCircles.innerHTML = circlesHTML;
 }
 
+// Render calibrated physical scale ruler beneath the shape
+function renderRuler() {
+  if (!bbox) return;
+  const width = bbox.maxX - bbox.minX;
+  const height = bbox.maxY - bbox.minY;
+  const maxSpan = Math.max(width, height);
+  const imageCm = parseFloat(sizeSlider.value);
+  const unitsPerCm = maxSpan / imageCm;
+
+  // Bar spans the exact physical width of the shape
+  const shapeWidthCm = width / unitsPerCm;
+  const startX = bbox.minX;
+  const endX = bbox.maxX;
+  const y = bbox.maxY + maxSpan * 0.075;
+
+  const tickMajor = maxSpan * 0.022;
+  const tickMinor = maxSpan * 0.012;
+  const fontSize = Math.max(3, maxSpan * 0.032);
+  const sw = Math.max(0.25, maxSpan * 0.0025);
+
+  let html = `<line x1="${startX.toFixed(2)}" y1="${y.toFixed(2)}" x2="${endX.toFixed(2)}" y2="${y.toFixed(2)}" stroke="#9ca3af" stroke-width="${sw.toFixed(2)}"/>`;
+
+  // Sub-tick step in cm (0.1cm for small sizes, 0.5cm or 1cm for larger sizes)
+  const stepCm = imageCm <= 2.5 ? 0.1 : (imageCm <= 10 ? 0.5 : 1.0);
+  const totalSteps = Math.floor(shapeWidthCm / stepCm + 1e-6);
+
+  for (let i = 0; i <= totalSteps; i++) {
+    const cmVal = i * stepCm;
+    const tx = startX + cmVal * unitsPerCm;
+    const isMajor = Math.abs(cmVal - Math.round(cmVal)) < 1e-4 || i === 0;
+    const th = isMajor ? tickMajor : tickMinor;
+
+    html += `<line x1="${tx.toFixed(2)}" y1="${(y - th * 0.5).toFixed(2)}" x2="${tx.toFixed(2)}" y2="${(y + th * 0.5).toFixed(2)}" stroke="#9ca3af" stroke-width="${sw.toFixed(2)}"/>`;
+    if (isMajor) {
+      html += `<text x="${tx.toFixed(2)}" y="${(y + tickMajor * 1.45).toFixed(2)}" fill="#9ca3af" font-size="${fontSize.toFixed(2)}" font-family="sans-serif" text-anchor="middle">${Math.round(cmVal)} cm</text>`;
+    }
+  }
+
+  // End cap tick and overall image span label
+  html += `<line x1="${endX.toFixed(2)}" y1="${(y - tickMajor * 0.6).toFixed(2)}" x2="${endX.toFixed(2)}" y2="${(y + tickMajor * 0.6).toFixed(2)}" stroke="#60a5fa" stroke-width="${(sw * 1.2).toFixed(2)}"/>`;
+  html += `<text x="${((startX + endX) * 0.5).toFixed(2)}" y="${(y + tickMajor * 2.8).toFixed(2)}" fill="#60a5fa" font-size="${(fontSize * 0.95).toFixed(2)}" font-family="sans-serif" text-anchor="middle">Image Max Span: ${imageCm.toFixed(1)} cm (Width: ${shapeWidthCm.toFixed(2)} cm × Height: ${(height / unitsPerCm).toFixed(2)} cm)</text>`;
+
+  layerRuler.innerHTML = html;
+}
+
 function updateStats(status) {
-  const R = parseFloat(radSlider.value);
+  const R = getTargetRadiusUnits();
   const packedArea = circles.length * Math.PI * R * R;
   const density = shapeArea > 0 ? Math.min(100, (packedArea / shapeArea) * 100) : 0;
 
@@ -744,15 +883,15 @@ function updateStats(status) {
 
 function startPacking() {
   if (polygon.length === 0) return;
-  const R = parseFloat(radSlider.value);
+  const R = getTargetRadiusUnits();
   activeCircle = null;
   preProbeSnapshot = null;
   pocketCandidates = [];
+  failedPocketHistory = [];
   needsRescan = true;
   sharedGrid = new SpatialGrid(R * 2.1);
   layerBoundary.innerHTML = "";
 
-  // Instant Hex Grid Seeding
   seedHexGrid();
   render();
 
@@ -801,12 +940,21 @@ document.getElementById('svgFile').onchange = (e) => {
 
 document.getElementById('exportBtn').onclick = () => {
   const svgNs = ["http:", "", "www.w3.org", "2000", "svg"].join("/");
+  const vbParts = originalViewBox.trim().split(/[\s,]+/).map(Number);
+  const maxSpanUnits = Math.max(bbox.maxX - bbox.minX, bbox.maxY - bbox.minY);
+  const imageSpanMm = parseFloat(sizeSlider.value) * 10.0;
+  const mmPerUnit = imageSpanMm / maxSpanUnits;
+
+  const physWidthMm = (vbParts[2] * mmPerUnit).toFixed(2);
+  const physHeightMm = (vbParts[3] * mmPerUnit).toFixed(2);
+
   const circleTags = circles.map(c =>
     `  <circle cx="${c.x.toFixed(3)}" cy="${c.y.toFixed(3)}" r="${c.r.toFixed(3)}" fill="none" stroke="#000000" stroke-width="${(baseStrokeWidth * 0.5).toFixed(3)}"/>`
   ).join("\n");
 
+  // Always include original contour path on export regardless of preview toggle state
   const svgOutput = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="${svgNs}" viewBox="${originalViewBox}">
+<svg xmlns="${svgNs}" width="${physWidthMm}mm" height="${physHeightMm}mm" viewBox="${originalViewBox}">
   <path d="${rawPathD}" fill="none" stroke="#000000" stroke-width="${baseStrokeWidth.toFixed(3)}"/>
 ${circleTags}
 </svg>`;
@@ -815,7 +963,7 @@ ${circleTags}
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "packed_circles.svg";
+  a.download = `packed_circles_${sizeSlider.value}cm_r${radSlider.value}mm.svg`;
   a.click();
   URL.revokeObjectURL(url);
 };
